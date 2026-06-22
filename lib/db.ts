@@ -15,6 +15,7 @@ export type Product = {
 
 export type Cart = {
   id: string;
+  userId: string;
   items: Array<{ productId: string; quantity: number; unitPriceCents: number }>;
   promoCode: string | null;
   subtotalCents: number;
@@ -54,6 +55,7 @@ export const db = {
   async getCart(cartId: string): Promise<Cart | null> {
     const result = await pool.query<{
       id: string;
+      user_id: string;
       items: string;
       promo_code: string | null;
       subtotal_cents: number;
@@ -62,7 +64,7 @@ export const db = {
       created_at: string;
       updated_at: string;
     }>(
-      `SELECT id, items, promo_code, subtotal_cents, discount_cents, total_cents, created_at, updated_at
+      `SELECT id, user_id, items, promo_code, subtotal_cents, discount_cents, total_cents, created_at, updated_at
        FROM carts
        WHERE id = $1`,
       [cartId]
@@ -75,6 +77,7 @@ export const db = {
     const row = result.rows[0];
     return {
       id: row.id,
+      userId: row.user_id,
       items: JSON.parse(row.items),
       promoCode: row.promo_code,
       subtotalCents: row.subtotal_cents,
@@ -86,29 +89,51 @@ export const db = {
   },
 
   /**
-   * Updates a cart with discount and promo code information.
+   * Updates a cart with discount and promo code information using optimistic locking.
+   *
+   * Validates that the cart exists and has not been modified since the last read
+   * (via the updated_at timestamp). Returns a success indicator to confirm the
+   * update was applied.
    *
    * @param cartId - The cart ID
    * @param promoCode - The promo code to apply
    * @param discountCents - The discount amount in cents
    * @param newTotalCents - The new total in cents
+   * @param expectedUpdatedAt - The updated_at timestamp from the cart when it was last read
+   * @returns true if update succeeded, false if cart was concurrently modified
+   *
+   * @throws Error if cart not found or database error
    *
    * @example
-   * await db.updateCartWithPromo("cart_123", "SAVE10", 1000, 9000);
+   * const cart = await db.getCart("cart_123");
+   * const success = await db.updateCartWithPromo(
+   *   "cart_123",
+   *   "SAVE10",
+   *   1000,
+   *   9000,
+   *   cart.updatedAt
+   * );
+   * if (!success) {
+   *   throw new Error("Cart was modified by another request");
+   * }
    */
   async updateCartWithPromo(
     cartId: string,
     promoCode: string,
     discountCents: number,
-    newTotalCents: number
-  ): Promise<void> {
+    newTotalCents: number,
+    expectedUpdatedAt: string
+  ): Promise<boolean> {
     const now = new Date().toISOString();
-    await pool.query(
+    const result = await pool.query(
       `UPDATE carts
        SET promo_code = $1, discount_cents = $2, total_cents = $3, updated_at = $4
-       WHERE id = $5`,
-      [promoCode, discountCents, newTotalCents, now, cartId]
+       WHERE id = $5 AND updated_at = $6`,
+      [promoCode, discountCents, newTotalCents, now, cartId, expectedUpdatedAt]
     );
+
+    // Fail closed: rowCount must be exactly 1 (cart found and not concurrently modified)
+    return result.rowCount === 1;
   },
 
   async query<T = Record<string, unknown>>(

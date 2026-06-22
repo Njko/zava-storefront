@@ -2,11 +2,19 @@ import { NextRequest, NextResponse } from 'next/server';
 import { z } from 'zod';
 import { db } from '@/lib/db';
 import { getPromoCode, isPromoCodeValid, calculateDiscount, applyPromoRequestSchema, applyPromoResponseSchema } from '@/lib/promo';
+import { getAuthUser } from '@/lib/auth';
 
 /**
  * Applies a promo code to a cart and returns the updated cart with discount breakdown.
  *
+ * Requires authentication (Bearer token) and authorization (user owns the cart).
+ *
  * POST /api/carts/:cartId/apply-promo
+ *
+ * Request headers:
+ * ```
+ * Authorization: Bearer user_123
+ * ```
  *
  * Request body:
  * ```json
@@ -28,8 +36,11 @@ import { getPromoCode, isPromoCodeValid, calculateDiscount, applyPromoRequestSch
  * ```
  *
  * Error responses:
+ * - 401 if not authenticated
+ * - 403 if user does not own the cart
  * - 400 if promo code is invalid, expired, or malformed
- * - 404 if cart not found
+ * - 404 if cart not found (generic message)
+ * - 409 if cart was modified by concurrent request (race condition)
  *
  * @param req - The Next.js request object
  * @param context - Route context containing cartId
@@ -38,6 +49,7 @@ import { getPromoCode, isPromoCodeValid, calculateDiscount, applyPromoRequestSch
  * @example
  * const res = await fetch('/api/carts/cart_123/apply-promo', {
  *   method: 'POST',
+ *   headers: { 'Authorization': 'Bearer user_123' },
  *   body: JSON.stringify({ promoCode: 'SAVE10' }),
  * });
  * const data = await res.json();
@@ -47,6 +59,18 @@ export async function POST(
   { params }: { params: { cartId: string } }
 ) {
   try {
+    // 1. Authentication check (fail closed)
+    const authUser = await getAuthUser(req);
+    if (!authUser) {
+      return NextResponse.json(
+        {
+          error: 'unauthorized',
+          message: 'Authentication required',
+        },
+        { status: 401 }
+      );
+    }
+
     // Validate and parse request body
     const body = await req.json();
     const parsed = applyPromoRequestSchema.safeParse(body);
@@ -64,25 +88,37 @@ export async function POST(
     const { promoCode } = parsed.data;
     const { cartId } = params;
 
-    // Validate cart exists
+    // Validate cart exists (generic error message)
     const cart = await db.getCart(cartId);
     if (!cart) {
       return NextResponse.json(
         {
-          error: 'cart_not_found',
-          message: `Cart with ID ${cartId} not found`,
+          error: 'not_found',
+          message: 'The requested resource was not found',
         },
         { status: 404 }
+      );
+    }
+
+    // 2. Authorization check (IDOR prevention) - verify user owns the cart
+    if (cart.userId !== authUser.userId) {
+      return NextResponse.json(
+        {
+          error: 'forbidden',
+          message: 'Access denied',
+        },
+        { status: 403 }
       );
     }
 
     // Fetch promo code from database
     const promoDB = await getPromoCode(db, promoCode);
     if (!promoDB) {
+      // Generic error message (no promo code disclosure)
       return NextResponse.json(
         {
-          error: 'promo_code_not_found',
-          message: `Promo code "${promoCode}" does not exist`,
+          error: 'invalid_promo_code',
+          message: 'The promo code is invalid or has expired',
         },
         { status: 400 }
       );
@@ -90,10 +126,11 @@ export async function POST(
 
     // Validate promo code is active and within date range
     if (!isPromoCodeValid(promoDB)) {
+      // Generic error message (no promo code disclosure)
       return NextResponse.json(
         {
-          error: 'promo_code_invalid',
-          message: `Promo code "${promoCode}" is expired or inactive`,
+          error: 'invalid_promo_code',
+          message: 'The promo code is invalid or has expired',
         },
         { status: 400 }
       );
@@ -104,7 +141,25 @@ export async function POST(
     const newTotal = Math.max(0, cart.subtotalCents - discountAmount);
 
     // Update cart with promo code and discount
-    await db.updateCartWithPromo(cartId, promoDB.code, discountAmount, newTotal);
+    // Pass the current updatedAt for optimistic locking (race condition prevention)
+    const updateSuccess = await db.updateCartWithPromo(
+      cartId,
+      promoDB.code,
+      discountAmount,
+      newTotal,
+      cart.updatedAt
+    );
+
+    // Fail closed: if update failed, cart was concurrently modified
+    if (!updateSuccess) {
+      return NextResponse.json(
+        {
+          error: 'conflict',
+          message: 'The cart was modified. Please retry your request',
+        },
+        { status: 409 }
+      );
+    }
 
     // Return response
     const response = applyPromoResponseSchema.parse({
@@ -130,7 +185,7 @@ export async function POST(
       );
     }
 
-    // Log unexpected errors
+    // Log detailed error for debugging (never expose in response)
     console.error('Error applying promo code:', error);
 
     return NextResponse.json(
